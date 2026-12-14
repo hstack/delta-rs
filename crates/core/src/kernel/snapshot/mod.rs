@@ -1606,6 +1606,12 @@ impl EagerSnapshot {
             .unwrap_or_else(|err| panic!("unexpected error loading EagerSnapshot log data: {err}"))
     }
 
+    /// Whether the active-file metadata has already been materialized for this snapshot.
+    /// This performs no I/O and is true for a materialized empty table.
+    pub fn has_materialized_files(&self) -> bool {
+        self.snapshot.materialized_files().is_some()
+    }
+
     /// Get the metadata size in the snapshot
     pub fn files_metadata_size(&self) -> usize {
         self.snapshot

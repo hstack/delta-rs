@@ -608,7 +608,15 @@ impl TableProvider for DeltaTableOldProvider {
     }
 
     async fn scan_with_args<'a>(&self, state: &dyn Session, args: ScanArgs<'a>) -> Result<ScanResult> {
-        register_store(self.log_store(), state.runtime_env().as_ref());
+        let log_store = self.log_store();
+        register_store(log_store.clone(), state.runtime_env().as_ref());
+        // The classic planner enumerates and prunes materialized file metadata.
+        let snapshot = self
+            .snapshot()?
+            .snapshot()
+            .clone()
+            .with_files(log_store.as_ref())
+            .await?;
         let filters = args.filters().unwrap_or(&[]);
         let filter_expr = conjunction(filters.iter().cloned());
 
@@ -620,11 +628,10 @@ impl TableProvider for DeltaTableOldProvider {
             schema: self.schema.clone(),
         };
 
-        let config = config
-            .build(self.snapshot()?.snapshot())?;
+        let config = config.build(&snapshot)?;
 
         let projection = args.projection().map(|p| p.to_vec());
-        let scan = DeltaScanBuilder::new(self.snapshot()?.snapshot(), self.log_store(), state)
+        let scan = DeltaScanBuilder::new(&snapshot, log_store, state)
             .with_projection(projection.as_ref())
             .with_limit(args.limit())
             .with_filter(filter_expr)
@@ -646,5 +653,85 @@ impl TableProvider for DeltaTableOldProvider {
     fn statistics(&self) -> Option<Statistics> {
         // HSTACK: removed in upstream as well
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::{DataType, PrimitiveType, Snapshot, StructField};
+    use crate::test_utils::TestResult;
+    use arrow::array::Int64Array;
+    use arrow::record_batch::RecordBatch;
+    use datafusion::prelude::SessionContext;
+    use object_store::{ObjectStoreExt, path::Path};
+
+    #[tokio::test]
+    async fn classic_scan_replays_lazy_snapshot() -> TestResult {
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow::array::ArrayRef,
+        )])?;
+        let empty = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([StructField::new(
+                "id",
+                DataType::Primitive(PrimitiveType::Long),
+                true,
+            )])
+            .await?;
+        let empty_version = empty.version().unwrap();
+        let table = empty.write(vec![batch]).await?;
+        let log_store = table.log_store();
+        let mut lazy = DeltaTable::new(log_store.clone());
+        lazy.state = Some(DeltaTableState::new(crate::hacks::new_delta_eager_snapshot(
+            Snapshot::try_new(log_store.as_ref(), table.version()).await?,
+        )));
+        assert!(!lazy.snapshot()?.snapshot().has_materialized_files());
+
+        let ctx = SessionContext::new();
+        ctx.register_table("lazy", Arc::new(lazy.table_provider_old()))?;
+        for (sql, expected) in [
+            ("SELECT count(*) FROM lazy", vec![3]),
+            ("SELECT id FROM lazy WHERE id > 1 ORDER BY id", vec![2, 3]),
+            ("SELECT count(*) FROM (SELECT id FROM lazy LIMIT 1)", vec![1]),
+        ] {
+            let batches = ctx.sql(sql).await?.collect().await?;
+            let actual: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                })
+                .copied()
+                .collect();
+            assert_eq!(actual, expected, "{sql}");
+        }
+
+        lazy.state = Some(DeltaTableState::new(crate::hacks::new_delta_eager_snapshot(
+            Snapshot::try_new(log_store.as_ref(), Some(empty_version)).await?,
+        )));
+        ctx.register_table("lazy_empty", Arc::new(lazy.table_provider_old()))?;
+        let batches = ctx
+            .sql("SELECT count(*) FROM lazy_empty")
+            .await?
+            .collect()
+            .await?;
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(count.value(0), 0);
+
+        let add_commit = Path::from(format!("_delta_log/{:020}.json", table.version().unwrap()));
+        log_store.object_store().delete(&add_commit).await?;
+        let result = ctx.sql("SELECT count(*) FROM lazy").await?.collect().await;
+        assert!(result.is_err(), "missing log must not produce an empty scan");
+        Ok(())
     }
 }
